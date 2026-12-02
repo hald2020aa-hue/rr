@@ -35,6 +35,9 @@ def main() -> int:
             "DASH fallback": "DASH (Auto)" in source,
             "duplicate stream removal": ".distinctBy { it.videoUrl }" in source,
             "patch marker": MARKER in source,
+            "runtime WebView fallback": "QARI_WEBVIEW_RUNTIME_FALLBACK_V1" in source,
+            "JavaScript media interception": "shouldInterceptRequest" in source,
+            "WebView playback trigger": "mediaPlaybackRequiresUserGesture = false" in source,
         }
         failed = [name for name, ok in checks.items() if not ok]
         if failed:

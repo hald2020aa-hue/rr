@@ -1,5 +1,12 @@
 package eu.kanade.tachiyomi.animeextension.ar.hentaixplanet
 
+import android.annotation.SuppressLint
+import android.app.Application
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebView
+import uy.kohesive.injekt.injectLazy
+import java.util.concurrent.CountDownLatch
 import aniyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
@@ -15,11 +22,13 @@ import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 
 /**
- * Qari V5: source-specific HTML playback adapters for the seven configured sources.
+ * Qari V7: static HTML plus JavaScript WebView playback adapters for the seven configured sources.
  * Media must be exposed by ordinary public pages or supported player endpoints.
  * No fabricated video entries, DRM removal, CAPTCHA bypass or Chrome cookie export.
  */
 internal object QariPlaybackExtractor {
+    private val application: Application by injectLazy()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private enum class Family { DOOPLAY, KVS, WORDPRESS, GENERIC }
 
     private data class Profile(
@@ -321,14 +330,19 @@ internal object QariPlaybackExtractor {
         }
 
         if (media.isEmpty()) {
+            val runtimeVideos = runCatching {
+                runtimePlaybackVideos(episodeUrl, client, headers, sourceName)
+            }.getOrDefault(emptyList())
+            if (runtimeVideos.isNotEmpty()) return runtimeVideos
+
             val diagnostic = failures.distinct().take(3).joinToString(", ").ifBlank {
-                if (checked == 0 && optionsFound == 0) "no recognized playable media in HTML"
+                if (checked == 0 && optionsFound == 0) "no recognized playable media in HTML or WebView"
                 else "no direct stream"
             }
             throw IllegalStateException(
                 "لم يتم استخراج فيديو قابل للتشغيل من $sourceName " +
                     "(servers=$optionsFound, embedded=$checked, reason=$diagnostic). " +
-                    "قد يكون الخادم محمياً أو يحتاج تشغيل JavaScript في المتصفح"
+                    "لم يرصد WebView رابط فيديو عاماً؛ قد يتطلب الخادم تحققاً أو تسجيل دخول أو DRM."
             )
         }
         // QARI_V6_MULTISERVER_PLAYLISTUTILS: expand master playlists into real quality variants.
@@ -377,4 +391,193 @@ internal object QariPlaybackExtractor {
                 sourceQuality.find(it.videoTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             }
     }
+
+    // QARI_WEBVIEW_RUNTIME_FALLBACK_V1: observe public media requests from JS players.
+    private data class RuntimeCaptured(
+        val url: String,
+        val referer: String,
+        val userAgent: String?,
+    )
+
+    private val runtimeMediaPattern = Regex(
+        """(?i)(?:\.(?:m3u8|mpd|mp4)(?:[?#]|$)|[?&](?:format|type|ext)=(?:m3u8|mpd|mp4)(?:&|$))""",
+    )
+
+    private fun runtimeMediaAllowed(raw: String): Boolean {
+        if (!runtimeMediaPattern.containsMatchIn(raw)) return false
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return false
+        val mediaHost = uri.host.orEmpty().lowercase()
+        return uri.scheme == "https" &&
+            mediaHost.isNotBlank() &&
+            uri.userInfo == null &&
+            uri.port in listOf(-1, 443) &&
+            mediaHost != "localhost" &&
+            !mediaHost.endsWith(".local") &&
+            !mediaHost.endsWith(".internal") &&
+            !mediaHost.matches(Regex("""(?:\d{1,3}\.){3}\d{1,3}"""))
+    }
+
+    /**
+     * Runs the episode page's normal JavaScript player in Android WebView and
+     * observes its own HTTPS HLS/DASH/MP4 requests. This does not bypass login,
+     * CAPTCHA, DRM, or site verification.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun runtimePlaybackVideos(
+        episodeUrl: String,
+        client: OkHttpClient,
+        headers: Headers,
+        sourceName: String,
+    ): List<Video> {
+        val firstMedia = CountDownLatch(1)
+        val captured = java.util.concurrent.ConcurrentHashMap<String, RuntimeCaptured>()
+        val viewRef = java.util.concurrent.atomic.AtomicReference<WebView?>(null)
+        val origin = runCatching {
+            val uri = URI(episodeUrl)
+            "${uri.scheme}://${uri.host}/"
+        }.getOrDefault(episodeUrl)
+
+        mainHandler.post {
+            val webView = runCatching { WebView(application) }.getOrNull()
+            if (webView == null) {
+                firstMedia.countDown()
+                return@post
+            }
+
+            viewRef.set(webView)
+            webView.settings.javaScriptEnabled = true
+            webView.settings.domStorageEnabled = true
+            webView.settings.javaScriptCanOpenWindowsAutomatically = true
+            webView.settings.mediaPlaybackRequiresUserGesture = false
+            headers["User-Agent"]?.let { webView.settings.userAgentString = it }
+            android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+            android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+            val playScript = """
+                (function() {
+                  try {
+                    document.querySelectorAll('video').forEach(function(v) {
+                      try {
+                        v.muted = true;
+                        var p = v.play();
+                        if (p && p.catch) p.catch(function(){});
+                      } catch(e) {}
+                    });
+                    document.querySelectorAll(
+                      'button,[role="button"],.vjs-big-play-button,.jw-icon-play,.play-button,.video-play'
+                    ).forEach(function(b) {
+                      var t = ((b.innerText || '') + ' ' +
+                        (b.getAttribute('aria-label') || '') + ' ' +
+                        (b.className || '')).toLowerCase();
+                      if (/(play|تشغيل|مشاهدة)/i.test(t)) {
+                        try { b.click(); } catch(e) {}
+                      }
+                    });
+                  } catch(e) {}
+                })();
+            """.trimIndent()
+
+            webView.webViewClient = object : android.webkit.WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: android.webkit.WebResourceRequest,
+                ): android.webkit.WebResourceResponse? {
+                    val url = request.url.toString()
+                    if (runtimeMediaAllowed(url)) {
+                        val requestHeaders = request.requestHeaders
+                        val referer = requestHeaders.entries
+                            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+                            ?.value
+                            ?.takeIf { it.startsWith("https://") }
+                            ?: episodeUrl
+                        val userAgent = requestHeaders.entries
+                            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                            ?.value
+                        captured.putIfAbsent(url, RuntimeCaptured(url, referer, userAgent))
+                        firstMedia.countDown()
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
+                override fun onPageFinished(view: WebView, url: String) {
+                    view.evaluateJavascript(playScript, null)
+                    for (delay in listOf(1200L, 3500L, 6500L)) {
+                        mainHandler.postDelayed({
+                            if (viewRef.get() === view) view.evaluateJavascript(playScript, null)
+                        }, delay)
+                    }
+                }
+            }
+
+            val loadHeaders = mutableMapOf("Referer" to origin)
+            headers["User-Agent"]?.let { loadHeaders["User-Agent"] = it }
+            runCatching { webView.loadUrl(episodeUrl, loadHeaders) }
+                .onFailure { firstMedia.countDown() }
+        }
+
+        val detected = try {
+            firstMedia.await(12, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (detected) {
+            try {
+                Thread.sleep(1500L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
+        mainHandler.post {
+            viewRef.getAndSet(null)?.let { webView ->
+                runCatching { webView.stopLoading() }
+                runCatching { webView.destroy() }
+            }
+        }
+
+        if (captured.isEmpty()) return emptyList()
+        return captured.values.distinctBy { it.url }.take(12).flatMap { stream ->
+            val provider = host(stream.url).ifBlank { "Video" }
+            val prefix = "$sourceName • $provider"
+            val playbackHeaders = requestHeaders(headers, stream.url, stream.referer).newBuilder()
+                .apply {
+                    stream.userAgent?.takeIf { it.isNotBlank() }?.let { set("User-Agent", it) }
+                }
+                .build()
+            val path = runCatching { URI(stream.url).path.orEmpty().lowercase() }.getOrDefault("")
+            when {
+                path.endsWith(".m3u8") -> {
+                    val variants = runCatching {
+                        PlaylistUtils(client, playbackHeaders).extractFromHls(
+                            playlistUrl = stream.url,
+                            referer = stream.referer,
+                            masterHeaders = playbackHeaders,
+                            videoHeaders = playbackHeaders,
+                            videoNameGen = { quality -> "$prefix • $quality" },
+                        )
+                    }.getOrElse { emptyList() }
+                    variants.ifEmpty {
+                        listOf(Video(stream.url, "$prefix • HLS (Auto)", stream.url, playbackHeaders))
+                    }
+                }
+                path.endsWith(".mpd") -> {
+                    val variants = runCatching {
+                        PlaylistUtils(client, playbackHeaders).extractFromDash(
+                            mpdUrl = stream.url,
+                            videoNameGen = { quality -> "$prefix • $quality" },
+                            mpdHeaders = playbackHeaders,
+                            videoHeaders = playbackHeaders,
+                            referer = stream.referer,
+                        )
+                    }.getOrElse { emptyList() }
+                    variants.ifEmpty {
+                        listOf(Video(stream.url, "$prefix • DASH (Auto)", stream.url, playbackHeaders))
+                    }
+                }
+                else -> listOf(Video(stream.url, "$prefix • Auto", stream.url, playbackHeaders))
+            }
+        }.distinctBy { it.videoUrl }
+    }
+
 }
