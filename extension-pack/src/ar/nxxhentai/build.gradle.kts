@@ -15,3 +15,7 @@ yuzono {
         baseUrl = "https://nxxhentai.net"
     }
 }
+
+dependencies {
+    implementation(project(":lib:playlistutils"))
+}

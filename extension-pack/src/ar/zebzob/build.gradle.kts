@@ -15,3 +15,7 @@ yuzono {
         baseUrl = "https://zebzob.net"
     }
 }
+
+dependencies {
+    implementation(project(":lib:playlistutils"))
+}

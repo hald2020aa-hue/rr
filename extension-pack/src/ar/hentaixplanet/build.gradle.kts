@@ -15,3 +15,7 @@ yuzono {
         baseUrl = "https://hentaixplanet.com"
     }
 }
+
+dependencies {
+    implementation(project(":lib:playlistutils"))
+}

@@ -15,3 +15,7 @@ yuzono {
         baseUrl = "https://arabshentai.com"
     }
 }
+
+dependencies {
+    implementation(project(":lib:playlistutils"))
+}
