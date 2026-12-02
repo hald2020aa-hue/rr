@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.ar.saudihentai
 
+import aniyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import okhttp3.FormBody
@@ -248,9 +249,9 @@ internal object QariPlaybackExtractor {
         // when the actual page lacks its characteristic data-post/nume/type markup.
         val dooplayOptions = if (profile.ajaxEnabled) episode.select(dooplaySelector)
             .distinctBy { "${it.attr("data-post")}:${it.attr("data-type")}:${it.attr("data-nume")}" }
-            .take(6) else emptyList()
+            .take(12) else emptyList()
         val optionsFound = dooplayOptions.size
-        if (dooplayOptions.isNotEmpty() && media.isEmpty()) {
+        if (dooplayOptions.isNotEmpty()) {
             val endpoint = "https://${host(episodeUrl)}/wp-admin/admin-ajax.php"
             val bounded = client.newBuilder().callTimeout(8, TimeUnit.SECONDS).build()
             for (option in dooplayOptions) {
@@ -281,13 +282,12 @@ internal object QariPlaybackExtractor {
                         }
                     }
                 }.onFailure { failures.add("AJAX ${it.javaClass.simpleName}") }
-                if (media.isNotEmpty()) break
             }
         }
 
         val boundedClient = client.newBuilder().callTimeout(8, TimeUnit.SECONDS).build()
         var checked = 0
-        while (embeds.isNotEmpty() && checked < 8 && media.size < 16) {
+        while (embeds.isNotEmpty() && checked < 16 && media.size < 32) {
             val entry = embeds.removeFirst()
             if (!visited.add(entry.url)) continue
             checked++
@@ -331,13 +331,50 @@ internal object QariPlaybackExtractor {
                     "قد يكون الخادم محمياً أو يحتاج تشغيل JavaScript في المتصفح"
             )
         }
-        return media.values.map { stream ->
-            val label = sourceQuality.find(stream.label.ifBlank { stream.url })?.value ?: "Auto"
+        // QARI_V6_MULTISERVER_PLAYLISTUTILS: expand master playlists into real quality variants.
+        val playlistUtils = PlaylistUtils(client, headers)
+        return media.values.flatMap { stream ->
             val provider = host(stream.url).ifBlank { "Video" }
-            Video(stream.url, "$sourceName • $provider • $label", stream.url,
-                requestHeaders(headers, stream.url, stream.referer))
-        }.sortedByDescending {
-            sourceQuality.find(it.videoTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        }
+            val prefix = "$sourceName • $provider"
+            val streamHeaders = requestHeaders(headers, stream.url, stream.referer)
+            val path = runCatching { URI(stream.url).path.orEmpty().lowercase() }.getOrDefault("")
+            when {
+                path.endsWith(".m3u8") -> {
+                    val variants = runCatching {
+                        playlistUtils.extractFromHls(
+                            playlistUrl = stream.url,
+                            referer = stream.referer,
+                            masterHeaders = streamHeaders,
+                            videoHeaders = streamHeaders,
+                            videoNameGen = { quality -> "$prefix • $quality" },
+                        )
+                    }.getOrElse { emptyList() }
+                    variants.ifEmpty {
+                        listOf(Video(stream.url, "$prefix • HLS (Auto)", stream.url, streamHeaders))
+                    }
+                }
+                path.endsWith(".mpd") -> {
+                    val variants = runCatching {
+                        playlistUtils.extractFromDash(
+                            mpdUrl = stream.url,
+                            videoNameGen = { quality -> "$prefix • $quality" },
+                            mpdHeaders = streamHeaders,
+                            videoHeaders = streamHeaders,
+                            referer = stream.referer,
+                        )
+                    }.getOrElse { emptyList() }
+                    variants.ifEmpty {
+                        listOf(Video(stream.url, "$prefix • DASH (Auto)", stream.url, streamHeaders))
+                    }
+                }
+                else -> {
+                    val label = sourceQuality.find(stream.label.ifBlank { stream.url })?.value ?: "Auto"
+                    listOf(Video(stream.url, "$prefix • $label", stream.url, streamHeaders))
+                }
+            }
+        }.distinctBy { it.videoUrl }
+            .sortedByDescending {
+                sourceQuality.find(it.videoTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            }
     }
 }
